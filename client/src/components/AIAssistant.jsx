@@ -160,15 +160,21 @@ export default function AIAssistant({ onMutation, showToast }) {
   const messagesEndRef = useRef(null);
   const inputRef = useRef(null);
 
+  const handleTranscriptReady = (transcript) => {
+    setInputText((prev) => (prev.trim() ? `${prev.trim()} ${transcript}` : transcript));
+    if (inputRef.current) {
+      inputRef.current.focus();
+    }
+  };
+
   const {
     messages,
     isLoading,
     isRecording,
-    voiceDraft,
     sendMessage,
     startVoiceInput,
     clearMessages,
-  } = useAI(onMutation);
+  } = useAI(onMutation, handleTranscriptReady);
 
   useEffect(() => {
     if (messagesEndRef.current) {
@@ -326,21 +332,33 @@ export default function AIAssistant({ onMutation, showToast }) {
           type="button"
           className={`ai-panel__voice-btn ${isRecording ? 'ai-panel__voice-btn--recording' : ''}`}
           onClick={startVoiceInput}
-          title={isRecording ? 'Stop voice recording' : 'Start voice input'}
-          aria-label={isRecording ? 'Stop voice recording' : 'Start voice input'}
+          title={isRecording ? 'Stop recording & generate transcript' : 'Start voice recording'}
+          aria-label={isRecording ? 'Stop recording & generate transcript' : 'Start voice recording'}
           id="ai-voice-btn"
         >
-          <MicIcon size={16} recording={isRecording} />
+          {isRecording ? (
+            <span
+              style={{
+                width: '10px',
+                height: '10px',
+                borderRadius: '2px',
+                background: '#ef4444',
+                display: 'inline-block',
+              }}
+            />
+          ) : (
+            <MicIcon size={16} recording={false} />
+          )}
         </button>
 
         <input
           ref={inputRef}
           className="ai-panel__text-input term-input"
           type="text"
-          value={isRecording ? voiceDraft : inputText}
+          value={inputText}
           onChange={(e) => setInputText(e.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder={isRecording ? 'Listening to voice...' : 'Ask Lee or type command (e.g. Summary, What is urgent?)...'}
+          placeholder={isRecording ? '● REC — Speak now, then click stop to transcribe...' : 'Ask Lee or type command (e.g. Summary, What is urgent?)...'}
           disabled={isLoading || isRecording}
           id="ai-text-input"
         />

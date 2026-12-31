@@ -6,7 +6,7 @@ import { aiApi } from '../utils/api.js';
 
 const MAX_MESSAGE_LENGTH = 2000;
 
-export function useAI(onMutation) {
+export function useAI(onMutation, onTranscriptReady) {
   const [messages, setMessages] = useState([
     {
       role: 'bot',
@@ -16,18 +16,19 @@ export function useAI(onMutation) {
   ]);
   const [isLoading, setIsLoading] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
-  const [voiceDraft, setVoiceDraft] = useState('');
   const recognitionRef = useRef(null);
   const finalTranscriptRef = useRef('');
   const latestTranscriptRef = useRef('');
-  const silenceTimerRef = useRef(null);
-  const hasSentVoiceRef = useRef(false);
+  const isManualStopRef = useRef(false);
+  const onTranscriptReadyRef = useRef(onTranscriptReady);
+
+  useEffect(() => {
+    onTranscriptReadyRef.current = onTranscriptReady;
+  }, [onTranscriptReady]);
 
   useEffect(() => {
     return () => {
-      if (silenceTimerRef.current) {
-        clearTimeout(silenceTimerRef.current);
-      }
+      isManualStopRef.current = true;
       if (recognitionRef.current) {
         try {
           recognitionRef.current.stop();
@@ -91,7 +92,7 @@ export function useAI(onMutation) {
     }
   }, [isLoading, onMutation]);
 
-  // ── Voice Input using Web Speech API (Continuous, Single-Send) ──
+  // ── Voice Input using Web Speech API (Record -> Click Stop -> Transcribe to Input) ──
   const startVoiceInput = useCallback(() => {
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
 
@@ -107,13 +108,15 @@ export function useAI(onMutation) {
       return;
     }
 
+    // Stop recording when user clicks the button again, then emit transcript to input
     if (isRecording) {
-      if (silenceTimerRef.current) {
-        clearTimeout(silenceTimerRef.current);
-        silenceTimerRef.current = null;
-      }
+      isManualStopRef.current = true;
       if (recognitionRef.current) {
-        recognitionRef.current.stop();
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // Ignore if already stopped
+        }
       }
       return;
     }
@@ -126,22 +129,7 @@ export function useAI(onMutation) {
 
     finalTranscriptRef.current = '';
     latestTranscriptRef.current = '';
-    hasSentVoiceRef.current = false;
-    setVoiceDraft('');
-
-    const flushAndSend = () => {
-      if (hasSentVoiceRef.current) return;
-      const fullText = (latestTranscriptRef.current || finalTranscriptRef.current).trim();
-      if (fullText) {
-        hasSentVoiceRef.current = true;
-        finalTranscriptRef.current = '';
-        latestTranscriptRef.current = '';
-        setVoiceDraft('');
-        sendMessage(fullText);
-      } else {
-        setVoiceDraft('');
-      }
-    };
+    isManualStopRef.current = false;
 
     recognition.onstart = () => setIsRecording(true);
 
@@ -157,31 +145,16 @@ export function useAI(onMutation) {
         }
       }
 
-      const combined = `${finalTranscriptRef.current} ${interim}`.trim();
-      latestTranscriptRef.current = combined;
-      setVoiceDraft(combined);
-
-      // Reset silence timer: auto-stop & send after 1.8s of silence once speech is captured
-      if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
-      silenceTimerRef.current = setTimeout(() => {
-        if (recognitionRef.current) {
-          try {
-            recognitionRef.current.stop();
-          } catch {
-            // Ignore if already stopped
-          }
-        }
-      }, 1800);
+      latestTranscriptRef.current = `${finalTranscriptRef.current} ${interim}`.trim();
     };
 
     recognition.onerror = (event) => {
       console.error('Speech recognition error:', event.error);
-      if (silenceTimerRef.current) {
-        clearTimeout(silenceTimerRef.current);
-        silenceTimerRef.current = null;
+      if (event.error === 'no-speech' && !isManualStopRef.current) {
+        return;
       }
+      isManualStopRef.current = true;
       setIsRecording(false);
-      setVoiceDraft('');
       if (event.error !== 'aborted' && event.error !== 'no-speech') {
         setMessages((prev) => [
           ...prev,
@@ -195,17 +168,29 @@ export function useAI(onMutation) {
     };
 
     recognition.onend = () => {
-      if (silenceTimerRef.current) {
-        clearTimeout(silenceTimerRef.current);
-        silenceTimerRef.current = null;
+      // Keep listening across browser pauses until user explicitly clicks stop
+      if (!isManualStopRef.current) {
+        try {
+          recognition.start();
+          return;
+        } catch {
+          // Fall through to finalize if restart fails
+        }
       }
+
       setIsRecording(false);
-      flushAndSend();
+      const transcript = (latestTranscriptRef.current || finalTranscriptRef.current).trim();
+      finalTranscriptRef.current = '';
+      latestTranscriptRef.current = '';
+
+      if (transcript && onTranscriptReadyRef.current) {
+        onTranscriptReadyRef.current(transcript);
+      }
     };
 
     recognitionRef.current = recognition;
     recognition.start();
-  }, [isRecording, sendMessage]);
+  }, [isRecording]);
 
   // ── Clear messages ──
   const clearMessages = useCallback(() => {
@@ -222,7 +207,6 @@ export function useAI(onMutation) {
     messages,
     isLoading,
     isRecording,
-    voiceDraft,
     sendMessage,
     startVoiceInput,
     clearMessages,
