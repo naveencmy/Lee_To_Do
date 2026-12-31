@@ -3,11 +3,16 @@
 // ═══════════════════════════════════════════════════════════════
 
 const API_BASE = import.meta.env.VITE_API_URL || '';
+const REQUEST_TIMEOUT_MS = 30000;
 
 async function request(path, options = {}) {
   const url = `${API_BASE}${path}`;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), options.timeoutMs || REQUEST_TIMEOUT_MS);
+
   const config = {
     headers: { 'Content-Type': 'application/json', ...options.headers },
+    signal: controller.signal,
     ...options,
   };
 
@@ -15,14 +20,23 @@ async function request(path, options = {}) {
     config.body = JSON.stringify(options.body);
   }
 
-  const response = await fetch(url, config);
+  try {
+    const response = await fetch(url, config);
 
-  if (!response.ok) {
-    const error = await response.json().catch(() => ({ error: 'Request failed' }));
-    throw new Error(error.error || error.message || `HTTP ${response.status}`);
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({ error: 'Request failed' }));
+      throw new Error(error.error || error.message || `HTTP ${response.status}`);
+    }
+
+    return response.json();
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      throw new Error('Request timed out. Please try again.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeoutId);
   }
-
-  return response.json();
 }
 
 // ── Task API ──

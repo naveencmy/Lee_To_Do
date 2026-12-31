@@ -227,8 +227,11 @@ aiRouter.post('/chat', async (c) => {
   }
 
   const { message } = body;
-  if (!message || !message.trim()) {
+  if (typeof message !== 'string' || !message.trim()) {
     return c.json({ error: 'Message is required' }, 400);
+  }
+  if (message.trim().length > 2000) {
+    return c.json({ error: 'Message exceeds maximum length of 2000 characters' }, 400);
   }
 
   // Fetch current board state
@@ -248,13 +251,17 @@ aiRouter.post('/chat', async (c) => {
   // 1. FAST DETERMINISTIC INTENT HANDLERS (Zero-Latency Guarantee)
   // ═══════════════════════════════════════════════════════════════
 
-  // A. DELETE INTENT
-  if (/\b(delete|remove|purge|drop|trash|kill|discard)\b/i.test(msgLower)) {
+  const isQuestion = /^(how|what|why|when|where|which|who|can i|could i|should i|is there|are there)\b/i.test(msgLower) || msgLower.endsWith('?');
+  const isCreatePrefix = /^(add|create|new|schedule|insert|remind me to)\b/i.test(msgLower);
+
+  // A. DELETE INTENT (only imperative delete commands, not questions or create-task titles)
+  if (!isQuestion && !isCreatePrefix && /\b(delete|remove|purge|drop|trash|kill|discard)\b/i.test(msgLower)) {
     const match = findTaskMatch(message, tasks);
     if (match) {
       await DB.prepare('DELETE FROM tasks WHERE id = ?').bind(match.id).run();
       return c.json({
         type: 'mutation',
+        engine: 'deterministic',
         mutation: { action: 'delete', task: { id: match.id, title: match.title } },
         result: { success: true },
         message: `Deleted task **"${match.title}"** (${match.column_name.toUpperCase()})`,
@@ -262,8 +269,8 @@ aiRouter.post('/chat', async (c) => {
     }
   }
 
-  // B. MOVE INTENT
-  if (/\b(move|shift|transfer|put)\b/i.test(msgLower)) {
+  // B. MOVE INTENT (only imperative move commands, not questions or create-task titles)
+  if (!isQuestion && !isCreatePrefix && /\b(move|shift|transfer|put)\b/i.test(msgLower)) {
     let targetCol = null;
     if (msgLower.includes('urgent')) targetCol = 'urgent';
     else if (msgLower.includes('progress') || msgLower.includes('doing')) targetCol = 'inprogress';
@@ -277,6 +284,7 @@ aiRouter.post('/chat', async (c) => {
         await DB.prepare('UPDATE tasks SET column_name = ?, updated_at = ? WHERE id = ?').bind(targetCol, now, match.id).run();
         return c.json({
           type: 'mutation',
+          engine: 'deterministic',
           mutation: { action: 'move', task: { id: match.id, column_name: targetCol } },
           result: { success: true },
           message: `Moved **"${match.title}"** to **${targetCol.toUpperCase()}**`,
@@ -286,8 +294,7 @@ aiRouter.post('/chat', async (c) => {
   }
 
   // C. CREATE / ADD TASK INTENT
-  const isCreateIntent = /\b(add|create|new|schedule|insert|remind me to)\b/i.test(msgLower) &&
-    !/\b(how to|why|what|show|list)\b/i.test(msgLower);
+  const isCreateIntent = !isQuestion && /\b(add|create|new|schedule|insert|remind me to)\b/i.test(msgLower);
 
   if (isCreateIntent) {
     let targetCol = 'todo';
@@ -314,8 +321,9 @@ aiRouter.post('/chat', async (c) => {
       .replace(/\s+/g, ' ');
 
     if (rawTitle.length >= 2) {
-      // Capitalize first letter
-      const finalTitle = rawTitle.charAt(0).toUpperCase() + rawTitle.slice(1);
+      // Capitalize first letter and bound length
+      const boundedTitle = rawTitle.slice(0, 300);
+      const finalTitle = boundedTitle.charAt(0).toUpperCase() + boundedTitle.slice(1);
       const id = `task_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
       const now = new Date().toISOString();
 
@@ -333,9 +341,10 @@ aiRouter.post('/chat', async (c) => {
 
       return c.json({
         type: 'mutation',
+        engine: 'deterministic',
         mutation: { action: 'create', task: { id, title: finalTitle, column_name: targetCol, due_date: dueDate, period } },
         result: { success: true, id },
-        message: ` Created task **"${finalTitle}"** in **${targetCol.toUpperCase()}**${dueLabel}${recurrenceLabel}`,
+        message: `Created task **"${finalTitle}"** in **${targetCol.toUpperCase()}**${dueLabel}${recurrenceLabel}`,
       });
     }
   }
@@ -347,29 +356,66 @@ aiRouter.post('/chat', async (c) => {
   else if (/\b(summary|digest|status|overview|report|stats|board)\b/i.test(msgLower)) questionIntent = 'summary';
 
   // ═══════════════════════════════════════════════════════════════
-  // 2. WORKERS AI EXECUTION WITH GRACEFUL FALLBACK
+  // 2. GROQ API / WORKERS AI EXECUTION WITH GRACEFUL FALLBACK
   // ═══════════════════════════════════════════════════════════════
   let aiOutputText = null;
+  let aiEngine = 'workers-ai';
 
-  if (AI && typeof AI.run === 'function') {
-    const now = new Date();
-    const boardContext = tasks.length > 0
-      ? `\n\nCurrent Board State (${now.toISOString().split('T')[0]}):\n${tasks.map(t =>
-        `- [${t.column_name.toUpperCase()}] "${t.title}" | Due: ${t.due_date || 'none'} | Period: ${t.period} | Checked: ${t.is_checked ? 'yes' : 'no'}${t.blocker_reason ? ` | Blocked: ${t.blocker_reason}` : ''} | ID: ${t.id}`
-      ).join('\n')}`
-      : '\n\nThe board is currently empty. No tasks yet.';
+  const now = new Date();
+  const contextTasks = tasks.slice(0, 100);
+  const boardContext = contextTasks.length > 0
+    ? `\n\nCurrent Board State (${now.toISOString().split('T')[0]}):\n${contextTasks.map(t =>
+      `- [${t.column_name.toUpperCase()}] "${t.title}" | Due: ${t.due_date || 'none'} | Period: ${t.period} | Checked: ${t.is_checked ? 'yes' : 'no'}${t.blocker_reason ? ` | Blocked: ${t.blocker_reason}` : ''} | ID: ${t.id}`
+    ).join('\n')}`
+    : '\n\nThe board is currently empty. No tasks yet.';
 
-    const currentDate = `\nCurrent Date & Time: ${now.toISOString()}`;
+  const currentDate = `\nCurrent Date & Time: ${now.toISOString()}`;
+  const aiPayload = {
+    messages: [
+      { role: 'system', content: SYSTEM_PROMPT + currentDate + boardContext },
+      { role: 'user', content: message }
+    ],
+    max_tokens: 1024,
+    temperature: 0.6,
+  };
+
+  // 2A. Try Groq API first if GROQ_API_KEY is configured
+  const groqKey = c.env?.GROQ_API_KEY;
+  if (groqKey && groqKey !== 'your_groq_api_key_here') {
+    const groqModel = c.env?.GROQ_MODEL || 'llama-3.1-8b-instant';
+    try {
+      const groqResp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${groqKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: groqModel,
+          messages: aiPayload.messages,
+          max_tokens: aiPayload.max_tokens,
+          temperature: aiPayload.temperature,
+        }),
+      });
+
+      if (groqResp.ok) {
+        const groqData = await groqResp.json();
+        const content = groqData?.choices?.[0]?.message?.content;
+        if (typeof content === 'string' && content.trim()) {
+          aiOutputText = content;
+          aiEngine = 'groq';
+        }
+      } else {
+        console.warn('Groq API error:', groqResp.status);
+      }
+    } catch (groqErr) {
+      console.warn('Groq API request failed, falling back:', groqErr.message);
+    }
+  }
+
+  // 2B. Fallback to Cloudflare Workers AI if Groq is unavailable/unconfigured
+  if (!aiOutputText && AI && typeof AI.run === 'function') {
     const gatewayId = c.env.AI_GATEWAY_ID || c.env.CF_AI_GATEWAY || c.env.AI_GATEWAY_SLUG;
-
-    const aiPayload = {
-      messages: [
-        { role: 'system', content: SYSTEM_PROMPT + currentDate + boardContext },
-        { role: 'user', content: message }
-      ],
-      max_tokens: 1024,
-      temperature: 0.6,
-    };
 
     try {
       let aiResponse;
@@ -379,11 +425,13 @@ aiRouter.post('/chat', async (c) => {
         aiResponse = await AI.run('@cf/meta/llama-3.1-8b-instruct', aiPayload);
       }
       aiOutputText = aiResponse?.response || aiResponse?.result?.response || (typeof aiResponse === 'string' ? aiResponse : null);
+      if (aiOutputText) aiEngine = 'workers-ai';
     } catch (gwErr) {
       console.warn('Workers AI primary model failed, trying fallback model:', gwErr.message);
       try {
         const fallbackResp = await AI.run('@cf/meta/llama-3-8b-instruct', aiPayload);
         aiOutputText = fallbackResp?.response || fallbackResp?.result?.response || (typeof fallbackResp === 'string' ? fallbackResp : null);
+        if (aiOutputText) aiEngine = 'workers-ai';
       } catch (fallbackErr) {
         console.warn('Workers AI fallback model also unavailable:', fallbackErr.message);
       }
@@ -398,12 +446,31 @@ aiRouter.post('/chat', async (c) => {
     if (toolCallMatch) {
       try {
         const rawMutation = JSON.parse(toolCallMatch[1]);
-        const mutation = rawMutation.action ? rawMutation : (rawMutation.task || rawMutation);
-        const result = await executeMutation(DB, mutation);
+        const mutation = rawMutation.action ? rawMutation : { action: rawMutation.action, task: rawMutation.task || rawMutation };
+        const validationError = validateMutation(mutation);
+        if (validationError) {
+          console.warn('AI mutation failed schema validation:', validationError);
+          return c.json({
+            type: 'conversation',
+            engine: aiEngine,
+            message: `I couldn't apply that change automatically (${validationError}). Please try phrasing it more specifically.`,
+          });
+        }
+
+        const result = await executeMutation(DB, mutation, tasks);
         const cleanText = aiOutputText.replace(/<tool_call>[\s\S]*?<\/tool_call>/g, '').replace(/```json[\s\S]*?```/g, '').trim();
+
+        if (!result.success) {
+          return c.json({
+            type: 'conversation',
+            engine: aiEngine,
+            message: result.error || 'Could not complete that task action.',
+          });
+        }
 
         return c.json({
           type: 'mutation',
+          engine: aiEngine,
           mutation: mutation,
           result: result,
           message: cleanText || `Done! ${getMutationDescription(mutation)}`,
@@ -416,6 +483,7 @@ aiRouter.post('/chat', async (c) => {
     // Return conversational text from LLM
     return c.json({
       type: 'conversation',
+      engine: aiEngine,
       message: aiOutputText.replace(/<\/?tool_call>/g, '').trim(),
     });
   }
@@ -430,28 +498,61 @@ aiRouter.post('/chat', async (c) => {
   const localReport = analyzeBoardLocally(tasks, questionIntent || 'summary', message);
   return c.json({
     type: 'conversation',
+    engine: 'local-copilot',
     message: localReport,
   });
 });
 
+const VALID_ACTIONS = new Set(['create', 'update', 'delete', 'move']);
+const VALID_COLUMNS = new Set(['todo', 'urgent', 'inprogress', 'blocked']);
+const VALID_PERIODS = new Set(['none', 'daily', 'weekly', 'monthly']);
+
+// ── Validate LLM-generated mutation payload before touching DB ──
+function validateMutation(mutation) {
+  if (!mutation || typeof mutation !== 'object') return 'Malformed mutation object';
+  if (!VALID_ACTIONS.has(mutation.action)) return `Unsupported action: ${mutation.action}`;
+  if (!mutation.task || typeof mutation.task !== 'object') return 'Missing task payload';
+
+  const { action, task } = mutation;
+  if (action === 'create' && (typeof task.title !== 'string' || !task.title.trim())) {
+    return 'Task title is required';
+  }
+  if (task.title !== undefined && (typeof task.title !== 'string' || task.title.trim().length > 300)) {
+    return 'Task title must be at most 300 characters';
+  }
+  if (task.column_name !== undefined && !VALID_COLUMNS.has(task.column_name)) {
+    return `Invalid column: ${task.column_name}`;
+  }
+  if (task.period !== undefined && !VALID_PERIODS.has(task.period)) {
+    return `Invalid period: ${task.period}`;
+  }
+  if (task.due_date !== undefined && task.due_date !== null && !/^\d{4}-\d{2}-\d{2}$/.test(String(task.due_date))) {
+    return 'Invalid due_date format';
+  }
+  return null;
+}
+
 // ── Execute a kanban mutation from AI ──
-async function executeMutation(db, mutation) {
+async function executeMutation(db, mutation, tasks = []) {
   const { action, task } = mutation;
   const now = new Date().toISOString();
 
   switch (action) {
     case 'create': {
       const id = `task_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+      const columnName = VALID_COLUMNS.has(task.column_name) ? task.column_name : 'todo';
+      const title = task.title.trim().slice(0, 300);
       const posResult = await db.prepare(
         'SELECT COALESCE(MAX(position), -1) + 1 as next_pos FROM tasks WHERE column_name = ?'
-      ).bind(task.column_name || 'todo').first();
+      ).bind(columnName).first();
 
       await db.prepare(
         `INSERT INTO tasks (id, title, column_name, due_date, period, blocker_reason, position, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).bind(
-        id, task.title, task.column_name || 'todo', task.due_date || null,
-        task.period || 'none', task.blocker_reason || null, posResult?.next_pos ?? 0, now, now
+        id, title, columnName, task.due_date || null,
+        VALID_PERIODS.has(task.period) ? task.period : 'none',
+        task.blocker_reason || null, posResult?.next_pos ?? 0, now, now
       ).run();
 
       return { success: true, id, action: 'created' };
@@ -467,10 +568,10 @@ async function executeMutation(db, mutation) {
         `UPDATE tasks SET title = ?, column_name = ?, due_date = ?, period = ?,
          blocker_reason = ?, updated_at = ? WHERE id = ?`
       ).bind(
-        task.title || existing.title,
-        task.column_name || existing.column_name,
+        task.title ? task.title.trim().slice(0, 300) : existing.title,
+        VALID_COLUMNS.has(task.column_name) ? task.column_name : existing.column_name,
         task.due_date !== undefined ? task.due_date : existing.due_date,
-        task.period || existing.period,
+        VALID_PERIODS.has(task.period) ? task.period : existing.period,
         task.blocker_reason !== undefined ? task.blocker_reason : existing.blocker_reason,
         now, task.id
       ).run();
@@ -482,13 +583,13 @@ async function executeMutation(db, mutation) {
       let targetId = task.id;
       let targetTitle = task.title || task.title_match;
       if (!targetId && targetTitle) {
-        const found = await db.prepare('SELECT id, title FROM tasks WHERE LOWER(title) LIKE ?').bind(`%${targetTitle.toLowerCase()}%`).first();
+        const found = findTaskMatch(targetTitle, tasks);
         if (found) {
           targetId = found.id;
           targetTitle = found.title;
         }
       }
-      if (!targetId) return { success: false, error: 'Task not found to delete' };
+      if (!targetId) return { success: false, error: 'Could not find a matching task to delete' };
       await db.prepare('DELETE FROM tasks WHERE id = ?').bind(targetId).run();
       return { success: true, id: targetId, title: targetTitle, action: 'deleted' };
     }
@@ -497,13 +598,15 @@ async function executeMutation(db, mutation) {
       let targetId = task.id;
       let targetTitle = task.title || task.title_match;
       if (!targetId && targetTitle) {
-        const found = await db.prepare('SELECT id, title FROM tasks WHERE LOWER(title) LIKE ?').bind(`%${targetTitle.toLowerCase()}%`).first();
+        const found = findTaskMatch(targetTitle, tasks);
         if (found) {
           targetId = found.id;
           targetTitle = found.title;
         }
       }
-      if (!targetId || !task.column_name) return { success: false, error: 'Task ID/title and column required' };
+      if (!targetId || !VALID_COLUMNS.has(task.column_name)) {
+        return { success: false, error: 'Could not find a matching task or valid target column' };
+      }
       await db.prepare(
         'UPDATE tasks SET column_name = ?, updated_at = ? WHERE id = ?'
       ).bind(task.column_name, now, targetId).run();

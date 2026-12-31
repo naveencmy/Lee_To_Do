@@ -1,14 +1,16 @@
 // ═══════════════════════════════════════════════════════════════
 // useAI Hook — AI Assistant state with text and voice input
 // ═══════════════════════════════════════════════════════════════
-import { useState, useRef, useCallback } from 'react';
+import { useState, useRef, useCallback, useEffect } from 'react';
 import { aiApi } from '../utils/api.js';
+
+const MAX_MESSAGE_LENGTH = 2000;
 
 export function useAI(onMutation) {
   const [messages, setMessages] = useState([
     {
       role: 'bot',
-      content: 'Hey! 👋 I\'m **Lee**, your AI task assistant. Try commands like:\n\n• "Add a task to submit ML assignment by Friday"\n• "Move the database project to urgent"\n• "Give me my weekly summary"\n• "What tasks are overdue?"\n\nI can also listen to your voice! 🎙️',
+      content: 'Hey! I\'m **Lee**, your AI task assistant. Try commands like:\n\n• "Add a task to submit ML assignment by Friday"\n• "Move the database project to urgent"\n• "Give me my weekly summary"\n• "What tasks are overdue?"\n\nI can also listen to your voice! 🎙️',
       type: 'conversation',
     },
   ]);
@@ -16,16 +18,41 @@ export function useAI(onMutation) {
   const [isRecording, setIsRecording] = useState(false);
   const recognitionRef = useRef(null);
 
+  useEffect(() => {
+    return () => {
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // Ignore cleanup errors if recognition already stopped
+        }
+        recognitionRef.current = null;
+      }
+    };
+  }, []);
+
   // ── Send a text message ──
   const sendMessage = useCallback(async (text) => {
-    if (!text.trim() || isLoading) return;
+    const trimmed = typeof text === 'string' ? text.trim() : '';
+    if (!trimmed || isLoading) return;
+    if (trimmed.length > MAX_MESSAGE_LENGTH) {
+      setMessages((prev) => [
+        ...prev,
+        {
+          role: 'bot',
+          content: `Message is too long (${trimmed.length} chars). Please keep it under ${MAX_MESSAGE_LENGTH} characters.`,
+          type: 'error',
+        },
+      ]);
+      return;
+    }
 
-    const userMsg = { role: 'user', content: text, type: 'user' };
+    const userMsg = { role: 'user', content: trimmed, type: 'user' };
     setMessages((prev) => [...prev, userMsg]);
     setIsLoading(true);
 
     try {
-      const response = await aiApi.chat(text);
+      const response = await aiApi.chat(trimmed);
 
       if (response.type === 'mutation') {
         const botMsg = {

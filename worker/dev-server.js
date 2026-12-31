@@ -125,6 +125,8 @@ const CF_ACCOUNT_ID = process.env.CF_ACCOUNT_ID;
 const CF_API_TOKEN = process.env.CF_API_TOKEN;
 const CF_AI_GATEWAY = process.env.CF_AI_GATEWAY || process.env.CF_AI_GATEWAY_ID || null;
 const AI_MODEL = '@cf/meta/llama-3.1-8b-instruct';
+const GROQ_API_KEY = process.env.GROQ_API_KEY;
+const GROQ_MODEL = process.env.GROQ_MODEL || 'llama-3.1-8b-instant';
 
 let lastAiError = null;
 let lastAiSuccessMethod = null;
@@ -141,6 +143,44 @@ function parseAiOutput(data) {
 }
 
 async function callWorkersAI(messages) {
+  // 0. Try Groq API first if GROQ_API_KEY is configured
+  if (GROQ_API_KEY && GROQ_API_KEY !== 'your_groq_api_key_here') {
+    try {
+      console.log(`🤖 Calling Groq API (${GROQ_MODEL})...`);
+      const groqResp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${GROQ_API_KEY}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: GROQ_MODEL,
+          messages,
+          max_tokens: 1024,
+          temperature: 0.6,
+        }),
+      });
+
+      if (groqResp.ok) {
+        const data = await groqResp.json();
+        const text = parseAiOutput(data);
+        if (text) {
+          lastAiSuccessMethod = `Groq API (${GROQ_MODEL})`;
+          lastAiError = null;
+          console.log(`Groq API success (${GROQ_MODEL})!`);
+          return text;
+        }
+      } else {
+        const errText = await groqResp.text();
+        console.warn('Groq API error:', groqResp.status, errText);
+        lastAiError = `Groq API HTTP ${groqResp.status}: ${errText.slice(0, 150)}`;
+      }
+    } catch (err) {
+      console.warn('Groq API fetch error:', err.message);
+      lastAiError = `Groq API network error: ${err.message}`;
+    }
+  }
+
   if (!CF_ACCOUNT_ID || !CF_API_TOKEN ||
     CF_ACCOUNT_ID === 'your_cloudflare_account_id_here' ||
     CF_API_TOKEN === 'your_cloudflare_api_token_here') {

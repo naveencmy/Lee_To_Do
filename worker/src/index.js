@@ -12,12 +12,24 @@ import { handleCronNotifications } from './cron/notifier.js';
 const app = new Hono();
 
 // ── CORS for cross-origin requests from Cloudflare Pages ──
-app.use('*', cors({
-  origin: '*',
-  allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  allowHeaders: ['Content-Type', 'Authorization'],
-  maxAge: 86400,
-}));
+app.use('*', async (c, next) => {
+  const allowedRaw = c.env?.ALLOWED_ORIGINS;
+  const allowedOrigins = allowedRaw
+    ? allowedRaw.split(',').map((o) => o.trim()).filter(Boolean)
+    : null;
+
+  const corsMiddleware = cors({
+    origin: (origin) => {
+      if (!allowedOrigins) return origin || '*';
+      return allowedOrigins.includes(origin) ? origin : allowedOrigins[0];
+    },
+    allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+    allowHeaders: ['Content-Type', 'Authorization'],
+    maxAge: 86400,
+  });
+
+  return corsMiddleware(c, next);
+});
 
 // ── Health check ──
 app.get('/api/health', (c) => {
@@ -36,7 +48,7 @@ app.notFound((c) => c.json({ error: 'Not Found' }, 404));
 // ── Error handler ──
 app.onError((err, c) => {
   console.error('Worker Error:', err.message, err.stack);
-  return c.json({ error: 'Internal Server Error', message: err.message }, 500);
+  return c.json({ error: 'Internal Server Error' }, 500);
 });
 
 // ── Export with scheduled handler for cron ──

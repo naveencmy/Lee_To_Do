@@ -18,41 +18,64 @@ pushRouter.get('/vapid-key', async (c) => {
 // ── POST /api/push/subscribe — Save push subscription ──
 pushRouter.post('/subscribe', async (c) => {
   const db = c.env.DB;
-  const body = await c.req.json();
-  const { subscription, deviceName } = body;
-  
-  if (!subscription || !subscription.endpoint) {
-    return c.json({ error: 'Invalid subscription' }, 400);
-  }
-  
-  const id = `sub_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
-  const keys = subscription.keys || {};
-  
+  let body;
   try {
-    // Upsert subscription (replace if endpoint exists)
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON request body' }, 400);
+  }
+  const { subscription, deviceName } = body || {};
+
+  if (!subscription || typeof subscription.endpoint !== 'string' || !subscription.endpoint.startsWith('https://')) {
+    return c.json({ error: 'Valid HTTPS push subscription endpoint is required' }, 400);
+  }
+
+  const keys = subscription.keys || {};
+  if (typeof keys.p256dh !== 'string' || !keys.p256dh || typeof keys.auth !== 'string' || !keys.auth) {
+    return c.json({ error: 'Valid subscription encryption keys (p256dh, auth) are required' }, 400);
+  }
+
+  const id = `sub_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+  const safeDeviceName = typeof deviceName === 'string' && deviceName.trim()
+    ? deviceName.trim().slice(0, 100)
+    : 'Unknown Device';
+
+  try {
     await db.prepare(
-      `INSERT OR REPLACE INTO push_subscriptions (id, endpoint, key_p256dh, key_auth, device_name, created_at)
-       VALUES (?, ?, ?, ?, ?, datetime('now'))`
-    ).bind(id, subscription.endpoint, keys.p256dh || '', keys.auth || '', deviceName || 'Unknown Device').run();
-    
+      `INSERT INTO push_subscriptions (id, endpoint, key_p256dh, key_auth, device_name, created_at)
+       VALUES (?, ?, ?, ?, ?, datetime('now'))
+       ON CONFLICT(endpoint) DO UPDATE SET
+         key_p256dh = excluded.key_p256dh,
+         key_auth = excluded.key_auth,
+         device_name = excluded.device_name`
+    ).bind(id, subscription.endpoint, keys.p256dh, keys.auth, safeDeviceName).run();
+
     return c.json({ success: true, id });
   } catch (err) {
-    return c.json({ error: 'Failed to save subscription', detail: err.message }, 500);
+    console.error('Failed to save subscription:', err.message);
+    return c.json({ error: 'Failed to save subscription' }, 500);
   }
 });
 
 // ── DELETE /api/push/unsubscribe — Remove push subscription ──
 pushRouter.delete('/unsubscribe', async (c) => {
   const db = c.env.DB;
-  const { endpoint } = await c.req.json();
-  
-  if (!endpoint) return c.json({ error: 'Endpoint is required' }, 400);
-  
+  let body;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON request body' }, 400);
+  }
+  const { endpoint } = body || {};
+
+  if (typeof endpoint !== 'string' || !endpoint) return c.json({ error: 'Endpoint is required' }, 400);
+
   try {
     await db.prepare('DELETE FROM push_subscriptions WHERE endpoint = ?').bind(endpoint).run();
     return c.json({ success: true });
   } catch (err) {
-    return c.json({ error: 'Failed to unsubscribe', detail: err.message }, 500);
+    console.error('Failed to unsubscribe:', err.message);
+    return c.json({ error: 'Failed to unsubscribe' }, 500);
   }
 });
 

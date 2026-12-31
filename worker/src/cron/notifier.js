@@ -5,9 +5,9 @@
 import { sendWebPush } from '../routes/push.js';
 
 // ── Timezone-Aware Local Time Resolver ──
-function getLocalTimeInfo(timezoneStr = 'Asia/Kolkata') {
+function getLocalTimeInfo(timezoneStr = 'Asia/Kolkata', referenceDate = new Date()) {
   try {
-    const now = new Date();
+    const now = referenceDate;
     const formatter = new Intl.DateTimeFormat('en-US', {
       timeZone: timezoneStr,
       hour12: false,
@@ -26,7 +26,7 @@ function getLocalTimeInfo(timezoneStr = 'Asia/Kolkata') {
     const weekday = (map.weekday || '').toLowerCase();
     return { hour, dateStr, weekday, now };
   } catch (e) {
-    const now = new Date();
+    const now = referenceDate;
     const hour = ((now.getUTCHours() + 5.5 + now.getUTCMinutes() / 60) % 24 + 24) % 24;
     const dateStr = now.toISOString().split('T')[0];
     const days = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
@@ -84,9 +84,8 @@ export async function handleCronNotifications(env, options = {}) {
       return { success: true, sent: 0, failed: 0, reason: 'no_subscriptions' };
     }
 
-    // 4. Compute dates
-    const tomorrowDate = new Date(now.getTime() + 86400000);
-    const tomorrowStr = tomorrowDate.toISOString().split('T')[0];
+    // 4. Compute dates in user's local timezone
+    const tomorrowStr = getLocalTimeInfo(timezone, new Date(now.getTime() + 86400000)).dateStr;
 
     const notifications = [];
 
@@ -142,7 +141,7 @@ export async function handleCronNotifications(env, options = {}) {
 
     // ── C. OVERDUE TASK ALARMS ──
     const overdueTasks = tasks.filter(t => t.due_date && t.due_date < todayStr);
-    if (overdueTasks.length > 0 && settings.remind_overdue_hours !== false) {
+    if (overdueTasks.length > 0 && Boolean(settings.remind_overdue_hours)) {
       notifications.push({
         title: `${overdueTasks.length} Overdue Task${overdueTasks.length > 1 ? 's' : ''} Alert`,
         body: overdueTasks.slice(0, 3).map(t => `• ${t.title} (due ${t.due_date})`).join('\n') +
