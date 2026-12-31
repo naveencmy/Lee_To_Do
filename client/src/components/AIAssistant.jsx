@@ -171,6 +171,7 @@ export default function AIAssistant({ onMutation, showToast }) {
     messages,
     isLoading,
     isRecording,
+    isTranscribing,
     sendMessage,
     startVoiceInput,
     clearMessages,
@@ -358,8 +359,14 @@ export default function AIAssistant({ onMutation, showToast }) {
           value={inputText}
           onChange={(e) => setInputText(e.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder={isRecording ? '● REC — Speak now, then click stop to transcribe...' : 'Ask Lee or type command (e.g. Summary, What is urgent?)...'}
-          disabled={isLoading || isRecording}
+          placeholder={
+            isRecording
+              ? '● REC — Speak now, then click stop to transcribe...'
+              : isTranscribing
+                ? 'Transcribing voice with Groq Whisper...'
+                : 'Ask Lee or type command (e.g. Summary, What is urgent?)...'
+          }
+          disabled={isLoading || isRecording || isTranscribing}
           id="ai-text-input"
         />
 

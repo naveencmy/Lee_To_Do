@@ -54,6 +54,28 @@ export const tasksApi = {
 // ── AI API ──
 export const aiApi = {
   chat: (message) => request('/api/ai/chat', { method: 'POST', body: { message } }),
+  transcribe: async (audioBlob) => {
+    const formData = new FormData();
+    const ext = audioBlob.type?.includes('mp4') ? 'm4a' : 'webm';
+    formData.append('audio', audioBlob, `voice.${ext}`);
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    try {
+      const response = await fetch(`${API_BASE}/api/ai/transcribe`, {
+        method: 'POST',
+        body: formData,
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        const error = await response.json().catch(() => ({ error: 'Transcription failed' }));
+        throw new Error(error.error || `HTTP ${response.status}`);
+      }
+      return response.json();
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  },
 };
 
 // ── Push API ──

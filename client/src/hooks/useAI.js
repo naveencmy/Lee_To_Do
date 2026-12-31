@@ -16,7 +16,11 @@ export function useAI(onMutation, onTranscriptReady) {
   ]);
   const [isLoading, setIsLoading] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
+  const [isTranscribing, setIsTranscribing] = useState(false);
   const recognitionRef = useRef(null);
+  const mediaRecorderRef = useRef(null);
+  const mediaStreamRef = useRef(null);
+  const audioChunksRef = useRef([]);
   const finalTranscriptRef = useRef('');
   const latestTranscriptRef = useRef('');
   const isManualStopRef = useRef(false);
@@ -29,6 +33,17 @@ export function useAI(onMutation, onTranscriptReady) {
   useEffect(() => {
     return () => {
       isManualStopRef.current = true;
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
+      if (mediaStreamRef.current) {
+        mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+        mediaStreamRef.current = null;
+      }
       if (recognitionRef.current) {
         try {
           recognitionRef.current.stop();
@@ -92,8 +107,8 @@ export function useAI(onMutation, onTranscriptReady) {
     }
   }, [isLoading, onMutation]);
 
-  // ── Voice Input using Web Speech API (Record -> Click Stop -> Transcribe to Input) ──
-  const startVoiceInput = useCallback(() => {
+  // ── Voice Input: High-accuracy MediaRecorder -> Groq Whisper STT (with Web Speech fallback) ──
+  const startWebSpeechFallback = useCallback(() => {
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
 
     if (!SpeechRecognition) {
@@ -105,19 +120,6 @@ export function useAI(onMutation, onTranscriptReady) {
           type: 'conversation',
         },
       ]);
-      return;
-    }
-
-    // Stop recording when user clicks the button again, then emit transcript to input
-    if (isRecording) {
-      isManualStopRef.current = true;
-      if (recognitionRef.current) {
-        try {
-          recognitionRef.current.stop();
-        } catch {
-          // Ignore if already stopped
-        }
-      }
       return;
     }
 
@@ -144,45 +146,34 @@ export function useAI(onMutation, onTranscriptReady) {
           interim += piece;
         }
       }
-
       latestTranscriptRef.current = `${finalTranscriptRef.current} ${interim}`.trim();
     };
 
     recognition.onerror = (event) => {
-      console.error('Speech recognition error:', event.error);
-      if (event.error === 'no-speech' && !isManualStopRef.current) {
-        return;
-      }
+      if (event.error === 'no-speech' && !isManualStopRef.current) return;
       isManualStopRef.current = true;
       setIsRecording(false);
       if (event.error !== 'aborted' && event.error !== 'no-speech') {
         setMessages((prev) => [
           ...prev,
-          {
-            role: 'bot',
-            content: `🎙️ Voice recognition error: ${event.error}. Please try again.`,
-            type: 'conversation',
-          },
+          { role: 'bot', content: `🎙️ Voice recognition error: ${event.error}.`, type: 'conversation' },
         ]);
       }
     };
 
     recognition.onend = () => {
-      // Keep listening across browser pauses until user explicitly clicks stop
       if (!isManualStopRef.current) {
         try {
           recognition.start();
           return;
         } catch {
-          // Fall through to finalize if restart fails
+          // Fall through
         }
       }
-
       setIsRecording(false);
       const transcript = (latestTranscriptRef.current || finalTranscriptRef.current).trim();
       finalTranscriptRef.current = '';
       latestTranscriptRef.current = '';
-
       if (transcript && onTranscriptReadyRef.current) {
         onTranscriptReadyRef.current(transcript);
       }
@@ -190,7 +181,91 @@ export function useAI(onMutation, onTranscriptReady) {
 
     recognitionRef.current = recognition;
     recognition.start();
-  }, [isRecording]);
+  }, []);
+
+  const startVoiceInput = useCallback(async () => {
+    if (isTranscribing) return;
+
+    // Stop active recording when user clicks the button again
+    if (isRecording) {
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.stop();
+        return;
+      }
+      isManualStopRef.current = true;
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // Ignore
+        }
+      }
+      return;
+    }
+
+    // Prefer MediaRecorder + Groq Whisper for high-accuracy STT
+    if (navigator.mediaDevices?.getUserMedia && typeof MediaRecorder !== 'undefined') {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        mediaStreamRef.current = stream;
+        audioChunksRef.current = [];
+
+        const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+          ? 'audio/webm;codecs=opus'
+          : MediaRecorder.isTypeSupported('audio/webm')
+            ? 'audio/webm'
+            : '';
+        const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+
+        recorder.ondataavailable = (e) => {
+          if (e.data && e.data.size > 0) {
+            audioChunksRef.current.push(e.data);
+          }
+        };
+
+        recorder.onstop = async () => {
+          setIsRecording(false);
+          if (mediaStreamRef.current) {
+            mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+            mediaStreamRef.current = null;
+          }
+
+          const audioBlob = new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
+          audioChunksRef.current = [];
+          if (audioBlob.size < 500) return;
+
+          setIsTranscribing(true);
+          try {
+            const data = await aiApi.transcribe(audioBlob);
+            const transcript = (data?.text || '').trim();
+            if (transcript && onTranscriptReadyRef.current) {
+              onTranscriptReadyRef.current(transcript);
+            }
+          } catch (err) {
+            setMessages((prev) => [
+              ...prev,
+              {
+                role: 'bot',
+                content: `🎙️ Transcription failed (${err.message}). Make sure GROQ_API_KEY is set on the worker.`,
+                type: 'error',
+              },
+            ]);
+          } finally {
+            setIsTranscribing(false);
+          }
+        };
+
+        mediaRecorderRef.current = recorder;
+        recorder.start();
+        setIsRecording(true);
+        return;
+      } catch (err) {
+        console.warn('MediaRecorder unavailable, falling back to Web Speech API:', err.message);
+      }
+    }
+
+    startWebSpeechFallback();
+  }, [isRecording, isTranscribing, startWebSpeechFallback]);
 
   // ── Clear messages ──
   const clearMessages = useCallback(() => {
@@ -207,6 +282,7 @@ export function useAI(onMutation, onTranscriptReady) {
     messages,
     isLoading,
     isRecording,
+    isTranscribing,
     sendMessage,
     startVoiceInput,
     clearMessages,

@@ -6,6 +6,63 @@ import { Hono } from 'hono';
 
 export const aiRouter = new Hono();
 
+const MAX_AUDIO_BYTES = 10 * 1024 * 1024; // 10 MB
+
+// ── POST /api/ai/transcribe — High-accuracy Speech-to-Text via Groq Whisper ──
+aiRouter.post('/transcribe', async (c) => {
+  const groqKey = c.env?.GROQ_API_KEY;
+  if (!groqKey || groqKey === 'your_groq_api_key_here') {
+    return c.json({ error: 'GROQ_API_KEY not configured' }, 503);
+  }
+
+  let formData;
+  try {
+    formData = await c.req.formData();
+  } catch {
+    return c.json({ error: 'Expected multipart/form-data with audio file' }, 400);
+  }
+
+  const audioFile = formData.get('audio');
+  if (!audioFile || typeof audioFile === 'string') {
+    return c.json({ error: 'Audio file is required' }, 400);
+  }
+  if (audioFile.size > MAX_AUDIO_BYTES) {
+    return c.json({ error: 'Audio file exceeds 10 MB limit' }, 400);
+  }
+
+  const groqForm = new FormData();
+  groqForm.append('file', audioFile, audioFile.name || 'voice.webm');
+  groqForm.append('model', 'whisper-large-v3-turbo');
+  groqForm.append('language', 'en');
+  groqForm.append(
+    'prompt',
+    'Kanban task management, daily morning 4:30 to 5:30 AM DSA preparation, urgent, reschedule, cancel task, due tomorrow, weekly.'
+  );
+
+  try {
+    const resp = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${groqKey}`,
+      },
+      body: groqForm,
+    });
+
+    if (!resp.ok) {
+      const errText = await resp.text();
+      console.warn('Groq Whisper error:', resp.status, errText);
+      return c.json({ error: 'Transcription failed' }, 502);
+    }
+
+    const data = await resp.json();
+    const text = typeof data?.text === 'string' ? data.text.trim() : '';
+    return c.json({ text, engine: 'groq-whisper' });
+  } catch (err) {
+    console.warn('Groq Whisper network error:', err.message);
+    return c.json({ error: 'Transcription service unavailable' }, 502);
+  }
+});
+
 // ── Date NLP Parser ──
 function parseDateNLP(text) {
   if (!text || typeof text !== 'string') return null;
@@ -185,36 +242,101 @@ function analyzeBoardLocally(tasks, intent, userMessage) {
   return summary;
 }
 
-// ── System prompt for the AI assistant ──
-const SYSTEM_PROMPT = `You are Lee, a smart personal productivity AI assistant for a task management Kanban board.
-You help a busy CSE student manage academic, project, research, and personal development tasks.
+// ── Native Function-Calling Tool Definitions (Anthropic/Google Tool-Use Standard) ──
+const AGENT_TOOLS = [
+  {
+    type: 'function',
+    function: {
+      name: 'create_task',
+      description: 'Create a new task on the Kanban board. Use when the user asks to add, create, schedule, or mentions a new routine/task (e.g., "Daily morning 4:30 to 5:30 is DSA preparation").',
+      parameters: {
+        type: 'object',
+        properties: {
+          title: { type: 'string', description: 'Concise, clear task title (include time range if mentioned, e.g. "DSA preparation (4:30 - 5:30 AM)").' },
+          column_name: { type: 'string', enum: ['todo', 'urgent', 'inprogress', 'blocked'], description: 'Target column. Use "urgent" if high priority, otherwise "todo".' },
+          due_date: { type: 'string', description: 'Optional due date in YYYY-MM-DD format.' },
+          period: { type: 'string', enum: ['none', 'daily', 'weekly', 'monthly'], description: 'Recurrence period. Use "daily" for daily routines.' },
+          blocker_reason: { type: 'string', description: 'Reason if column_name is "blocked".' },
+        },
+        required: ['title'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'update_task',
+      description: 'Update an existing task: reschedule due_date (e.g. when user says "I don\'t have time for this task"), rename title, change recurrence period, mark completed (is_checked), or update blocker_reason/notes.',
+      parameters: {
+        type: 'object',
+        properties: {
+          task_id_or_title: { type: 'string', description: 'Exact task ID or title keywords to match the target task.' },
+          title: { type: 'string', description: 'New title if renaming.' },
+          column_name: { type: 'string', enum: ['todo', 'urgent', 'inprogress', 'blocked'], description: 'Optional new column.' },
+          due_date: { type: 'string', description: 'New due date in YYYY-MM-DD format (or empty string to clear).' },
+          period: { type: 'string', enum: ['none', 'daily', 'weekly', 'monthly'], description: 'New recurrence period.' },
+          is_checked: { type: 'boolean', description: 'Set true to mark task completed, false to reopen.' },
+          blocker_reason: { type: 'string', description: 'Updated blocker reason or note.' },
+        },
+        required: ['task_id_or_title'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'move_task',
+      description: 'Move a task to another Kanban column (e.g. prioritize to "urgent", start in "inprogress", mark "blocked", or return to "todo").',
+      parameters: {
+        type: 'object',
+        properties: {
+          task_id_or_title: { type: 'string', description: 'Exact task ID or title keywords to match the task.' },
+          column_name: { type: 'string', enum: ['todo', 'urgent', 'inprogress', 'blocked'], description: 'Destination column.' },
+          blocker_reason: { type: 'string', description: 'Optional reason when moving to "blocked".' },
+        },
+        required: ['task_id_or_title', 'column_name'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'delete_task',
+      description: 'Cancel, delete, or remove a task from the board.',
+      parameters: {
+        type: 'object',
+        properties: {
+          task_id_or_title: { type: 'string', description: 'Exact task ID or title keywords to match the task to cancel/delete.' },
+        },
+        required: ['task_id_or_title'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'query_tasks',
+      description: 'Fetch specific tasks by filter (overdue, urgent, inprogress, blocked, todo, daily, weekly, or all) to answer a user question accurately.',
+      parameters: {
+        type: 'object',
+        properties: {
+          filter: { type: 'string', enum: ['all', 'overdue', 'due_today', 'urgent', 'inprogress', 'blocked', 'todo', 'daily', 'weekly'], description: 'Which subset of tasks to inspect.' },
+        },
+        required: ['filter'],
+      },
+    },
+  },
+];
 
-You have TWO modes of operation:
+// ── System prompt for the AI Agent ──
+const SYSTEM_PROMPT = `You are Lee, an autonomous AI task-management agent for a Kanban board.
 
-MODE 1 — KANBAN MUTATION (when user wants to create, edit, delete, or move tasks):
-You MUST respond with a JSON object wrapped in <tool_call> tags:
-<tool_call>
-{"action": "create|update|delete|move", "task": {"title": "...", "column_name": "todo|urgent|inprogress|blocked", "due_date": "YYYY-MM-DD", "period": "none|daily|weekly|monthly", "blocker_reason": "...", "id": "..."}}
-</tool_call>
-
-- For "create": title and column_name are required. due_date optional (YYYY-MM-DD format). period optional ('none','daily','weekly','monthly').
-- For "update": id is required, plus any fields to change.  
-- For "delete": id or title is required.
-- For "move": id or title and column_name are required.
-- When user says "urgent" or "high priority", set column_name to "urgent".
-- Default column is "todo".
-
-EXAMPLES:
-- User: "add task submit ML assignment by Friday" -> <tool_call>{"action": "create", "task": {"title": "Submit ML assignment", "column_name": "todo", "due_date": "YYYY-MM-DD", "period": "none"}}</tool_call>
-- User: "delete the ML assignment submit task" -> <tool_call>{"action": "delete", "task": {"title": "ML assignment submit"}}</tool_call>
-- User: "move database project to urgent" -> <tool_call>{"action": "move", "task": {"title": "database project", "column_name": "urgent"}}</tool_call>
-
-MODE 2 — CONVERSATION & ANALYTICS (when user asks questions, wants summaries, insights):
-Format like Google Gemini:
-- Lead with an overview metric bar: **Active: X** • **Urgent: Y** • **In Progress: Z** • **Overdue: W**
-- Group tasks under headers: ### Urgent, ### In Progress, ### To-Do, ### Blocked
-- Clean task items: - **Task Title** \`Due: YYYY-MM-DD\`
-- End with: > **Next Action Recommendation:** [1 concise advice].`;
+BEHAVIORAL RULES:
+1. ALWAYS use the provided tools whenever the user wants to add/schedule a task, cancel/delete a task, reschedule ("I don't have time for..."), prioritize ("this is urgent"), move columns, mark complete, or inspect specific tasks.
+2. NEVER dump a generic full-board summary when the user is giving a specific command or asking about a specific task. Answer specifically and concisely.
+3. For "I don't have time for [task]" without a specific date, reschedule due_date to tomorrow (or next week if requested) using update_task.
+4. For routines like "Daily morning 4:30 to 5:30 is DSA preparation", call create_task with period="daily" and include the time in the title.
+5. After executing tools, confirm the exact action taken in 1-2 clear sentences.`;
 
 // ── POST /api/ai/chat — Main AI endpoint ──
 aiRouter.post('/chat', async (c) => {
@@ -248,14 +370,140 @@ aiRouter.post('/chat', async (c) => {
   const msgLower = message.toLowerCase().trim();
 
   // ═══════════════════════════════════════════════════════════════
-  // 1. FAST DETERMINISTIC INTENT HANDLERS (Zero-Latency Guarantee)
+  // 1. GROQ NATIVE AGENTIC TOOL CALLING (Primary Engine)
   // ═══════════════════════════════════════════════════════════════
+  const now = new Date();
+  const todayStr = now.toISOString().split('T')[0];
+  const tomorrowStr = new Date(now.getTime() + 86400000).toISOString().split('T')[0];
+  const groqKey = c.env?.GROQ_API_KEY;
 
+  if (groqKey && groqKey !== 'your_groq_api_key_here') {
+    const groqModel = c.env?.GROQ_MODEL || 'llama-3.1-8b-instant';
+    const contextTasks = tasks.slice(0, 100);
+    const boardContext = contextTasks.length > 0
+      ? `\n\nCurrent Board State (${todayStr}, tomorrow=${tomorrowStr}):\n${contextTasks.map(t =>
+        `- [${t.column_name.toUpperCase()}] "${t.title}" | Due: ${t.due_date || 'none'} | Period: ${t.period} | Checked: ${t.is_checked ? 'yes' : 'no'}${t.blocker_reason ? ` | Blocked: ${t.blocker_reason}` : ''} | ID: ${t.id}`
+      ).join('\n')}`
+      : `\n\nThe board is currently empty (today=${todayStr}, tomorrow=${tomorrowStr}).`;
+
+    const messages = [
+      { role: 'system', content: SYSTEM_PROMPT + boardContext },
+      { role: 'user', content: message.trim() },
+    ];
+
+    try {
+      const groqResp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${groqKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: groqModel,
+          messages,
+          tools: AGENT_TOOLS,
+          tool_choice: 'auto',
+          max_tokens: 1024,
+          temperature: 0.3,
+        }),
+      });
+
+      if (groqResp.ok) {
+        const groqData = await groqResp.json();
+        const choiceMsg = groqData?.choices?.[0]?.message;
+
+        // Execute native tool calls if Groq invoked any tools
+        if (Array.isArray(choiceMsg?.tool_calls) && choiceMsg.tool_calls.length > 0) {
+          const toolResults = [];
+          let hasMutation = false;
+
+          for (const tc of choiceMsg.tool_calls) {
+            const fnName = tc?.function?.name;
+            let fnArgs = {};
+            try {
+              fnArgs = JSON.parse(tc?.function?.arguments || '{}');
+            } catch {
+              fnArgs = {};
+            }
+
+            const execResult = await executeAgentTool(DB, fnName, fnArgs, tasks, tomorrowStr);
+            if (execResult.mutated) hasMutation = true;
+            toolResults.push({
+              tool_call_id: tc.id,
+              name: fnName,
+              result: execResult,
+            });
+          }
+
+          // Second pass: let Groq synthesize a specific natural-language confirmation
+          let finalReply = null;
+          try {
+            const followUpMessages = [
+              ...messages,
+              choiceMsg,
+              ...toolResults.map(tr => ({
+                role: 'tool',
+                tool_call_id: tr.tool_call_id,
+                content: JSON.stringify(tr.result),
+              })),
+            ];
+            const secondResp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+              method: 'POST',
+              headers: {
+                'Authorization': `Bearer ${groqKey}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                model: groqModel,
+                messages: followUpMessages,
+                max_tokens: 512,
+                temperature: 0.4,
+              }),
+            });
+            if (secondResp.ok) {
+              const secondData = await secondResp.json();
+              finalReply = secondData?.choices?.[0]?.message?.content?.trim() || null;
+            }
+          } catch (followErr) {
+            console.warn('Groq follow-up synthesis skipped:', followErr.message);
+          }
+
+          const fallbackSummary = toolResults.map(tr => tr.result.summary || tr.result.error).filter(Boolean).join('\n');
+
+          return c.json({
+            type: hasMutation ? 'mutation' : 'conversation',
+            engine: 'groq',
+            tool_calls: toolResults.map(tr => ({ name: tr.name, success: tr.result.success })),
+            message: finalReply || fallbackSummary || 'Done!',
+          });
+        }
+
+        const content = choiceMsg?.content;
+        if (typeof content === 'string' && content.trim()) {
+          return c.json({
+            type: 'conversation',
+            engine: 'groq',
+            message: content.replace(/<\/?tool_call>/g, '').trim(),
+          });
+        }
+      } else {
+        console.warn('Groq API error:', groqResp.status);
+      }
+    } catch (groqErr) {
+      console.warn('Groq API request failed, falling back to local co-pilot:', groqErr.message);
+    }
+  } else {
+    console.warn('GROQ_API_KEY is not configured; using deterministic co-pilot.');
+  }
+
+  // ═══════════════════════════════════════════════════════════════
+  // 2. DETERMINISTIC AGENTIC FALLBACK (When Groq is Offline/Unset)
+  // ═══════════════════════════════════════════════════════════════
   const isQuestion = /^(how|what|why|when|where|which|who|can i|could i|should i|is there|are there)\b/i.test(msgLower) || msgLower.endsWith('?');
   const isCreatePrefix = /^(add|create|new|schedule|insert|remind me to)\b/i.test(msgLower);
 
-  // A. DELETE INTENT (only imperative delete commands, not questions or create-task titles)
-  if (!isQuestion && !isCreatePrefix && /\b(delete|remove|purge|drop|trash|kill|discard)\b/i.test(msgLower)) {
+  // A. CANCEL / DELETE INTENT
+  if (!isQuestion && !isCreatePrefix && /\b(cancel|delete|remove|purge|drop|trash|kill|discard)\b/i.test(msgLower)) {
     const match = findTaskMatch(message, tasks);
     if (match) {
       await DB.prepare('DELETE FROM tasks WHERE id = ?').bind(match.id).run();
@@ -264,37 +512,53 @@ aiRouter.post('/chat', async (c) => {
         engine: 'deterministic',
         mutation: { action: 'delete', task: { id: match.id, title: match.title } },
         result: { success: true },
-        message: `Deleted task **"${match.title}"** (${match.column_name.toUpperCase()})`,
+        message: `Cancelled and deleted task **"${match.title}"** (${match.column_name.toUpperCase()}).`,
       });
     }
   }
 
-  // B. MOVE INTENT (only imperative move commands, not questions or create-task titles)
-  if (!isQuestion && !isCreatePrefix && /\b(move|shift|transfer|put)\b/i.test(msgLower)) {
+  // B. RESCHEDULE / NO TIME INTENT
+  if (!isQuestion && /\b(reschedule|postpone|no time|don't have time|dont have time|push back|defer)\b/i.test(msgLower)) {
+    const match = findTaskMatch(message, tasks);
+    if (match) {
+      const newDate = parseDateNLP(message) || tomorrowStr;
+      await DB.prepare('UPDATE tasks SET due_date = ?, updated_at = ? WHERE id = ?').bind(newDate, now.toISOString(), match.id).run();
+      return c.json({
+        type: 'mutation',
+        engine: 'deterministic',
+        mutation: { action: 'update', task: { id: match.id, due_date: newDate } },
+        result: { success: true },
+        message: `Rescheduled **"${match.title}"** to **${newDate}**.`,
+      });
+    }
+  }
+
+  // C. PRIORITIZE / MOVE INTENT
+  if (!isQuestion && !isCreatePrefix && /\b(move|shift|transfer|put|prioritize|urgent|blocked|in progress)\b/i.test(msgLower)) {
     let targetCol = null;
-    if (msgLower.includes('urgent')) targetCol = 'urgent';
-    else if (msgLower.includes('progress') || msgLower.includes('doing')) targetCol = 'inprogress';
-    else if (msgLower.includes('block')) targetCol = 'blocked';
-    else if (msgLower.includes('todo') || msgLower.includes('to-do')) targetCol = 'todo';
+    if (/\b(urgent|prioritize|priority)\b/i.test(msgLower)) targetCol = 'urgent';
+    else if (/\b(progress|doing|start)\b/i.test(msgLower)) targetCol = 'inprogress';
+    else if (/\b(block|blocked)\b/i.test(msgLower)) targetCol = 'blocked';
+    else if (/\b(todo|to-do)\b/i.test(msgLower)) targetCol = 'todo';
 
     if (targetCol) {
       const match = findTaskMatch(message, tasks);
       if (match) {
-        const now = new Date().toISOString();
-        await DB.prepare('UPDATE tasks SET column_name = ?, updated_at = ? WHERE id = ?').bind(targetCol, now, match.id).run();
+        await DB.prepare('UPDATE tasks SET column_name = ?, updated_at = ? WHERE id = ?').bind(targetCol, now.toISOString(), match.id).run();
         return c.json({
           type: 'mutation',
           engine: 'deterministic',
           mutation: { action: 'move', task: { id: match.id, column_name: targetCol } },
           result: { success: true },
-          message: `Moved **"${match.title}"** to **${targetCol.toUpperCase()}**`,
+          message: `Moved **"${match.title}"** to **${targetCol.toUpperCase()}**.`,
         });
       }
     }
   }
 
-  // C. CREATE / ADD TASK INTENT
-  const isCreateIntent = !isQuestion && /\b(add|create|new|schedule|insert|remind me to)\b/i.test(msgLower);
+  // D. CREATE / ROUTINE INTENT (Explicit add OR implicit daily/weekly/time-range routine)
+  const hasRoutineOrTime = /\b(daily|weekly|monthly|every day|everyday|morning|evening)\b/i.test(msgLower) || /\b\d{1,2}:\d{2}\b/.test(msgLower);
+  const isCreateIntent = !isQuestion && (isCreatePrefix || hasRoutineOrTime);
 
   if (isCreateIntent) {
     let targetCol = 'todo';
@@ -303,17 +567,16 @@ aiRouter.post('/chat', async (c) => {
     else if (/\b(block|blocked)\b/i.test(msgLower)) targetCol = 'blocked';
 
     let period = 'none';
-    if (/\bdaily\b/i.test(msgLower)) period = 'daily';
+    if (/\b(daily|every day|everyday)\b/i.test(msgLower)) period = 'daily';
     else if (/\bweekly\b/i.test(msgLower)) period = 'weekly';
     else if (/\bmonthly\b/i.test(msgLower)) period = 'monthly';
 
     const dueDate = parseDateNLP(message);
 
-    // Clean title from command verbs and extracted properties
     let rawTitle = message
-      .replace(/\b(add|create|insert|schedule|new|task|item|todo|to-do|please|could you|can you|remind me to)\b/gi, ' ')
+      .replace(/\b(add|create|insert|schedule|new|task|item|todo|to-do|please|could you|can you|remind me to|is)\b/gi, ' ')
       .replace(/\b(in urgent|to urgent|in todo|to todo|in progress|to progress|in blocked|to blocked)\b/gi, ' ')
-      .replace(/\b(daily|weekly|monthly)\b/gi, ' ')
+      .replace(/\b(daily|weekly|monthly|every day|everyday)\b/gi, ' ')
       .replace(/\b(by|on|due|next)?\s*(today|tomorrow|yesterday|sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/gi, ' ')
       .replace(/\bin\s+\d+\s+days?\b/gi, ' ')
       .replace(/\b\d{4}-\d{2}-\d{2}\b/g, ' ')
@@ -321,11 +584,9 @@ aiRouter.post('/chat', async (c) => {
       .replace(/\s+/g, ' ');
 
     if (rawTitle.length >= 2) {
-      // Capitalize first letter and bound length
       const boundedTitle = rawTitle.slice(0, 300);
       const finalTitle = boundedTitle.charAt(0).toUpperCase() + boundedTitle.slice(1);
       const id = `task_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
-      const now = new Date().toISOString();
 
       const posResult = await DB.prepare(
         'SELECT COALESCE(MAX(position), -1) + 1 as next_pos FROM tasks WHERE column_name = ?'
@@ -334,7 +595,7 @@ aiRouter.post('/chat', async (c) => {
       await DB.prepare(
         `INSERT INTO tasks (id, title, column_name, due_date, period, blocker_reason, position, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?)`
-      ).bind(id, finalTitle, targetCol, dueDate || null, period, posResult?.next_pos ?? 0, now, now).run();
+      ).bind(id, finalTitle, targetCol, dueDate || null, period, posResult?.next_pos ?? 0, now.toISOString(), now.toISOString()).run();
 
       const recurrenceLabel = period !== 'none' ? ` (${period.toUpperCase()})` : '';
       const dueLabel = dueDate ? ` [Due: ${dueDate}]` : '';
@@ -349,134 +610,150 @@ aiRouter.post('/chat', async (c) => {
     }
   }
 
-  // D. STATUS & ANALYTICS QUESTIONS INTENT
+  // E. SPECIFIC QUERY INTENT
   let questionIntent = null;
   if (/\b(overdue|late|past due)\b/i.test(msgLower)) questionIntent = 'overdue';
   else if (/\b(focus|priority|priorities|next|what should i do)\b/i.test(msgLower)) questionIntent = 'focus';
   else if (/\b(summary|digest|status|overview|report|stats|board)\b/i.test(msgLower)) questionIntent = 'summary';
 
-  // ═══════════════════════════════════════════════════════════════
-  // 2. GROQ API EXECUTION WITH GRACEFUL LOCAL FALLBACK
-  // ═══════════════════════════════════════════════════════════════
-  let aiOutputText = null;
-  const aiEngine = 'groq';
-
-  const now = new Date();
-  const contextTasks = tasks.slice(0, 100);
-  const boardContext = contextTasks.length > 0
-    ? `\n\nCurrent Board State (${now.toISOString().split('T')[0]}):\n${contextTasks.map(t =>
-      `- [${t.column_name.toUpperCase()}] "${t.title}" | Due: ${t.due_date || 'none'} | Period: ${t.period} | Checked: ${t.is_checked ? 'yes' : 'no'}${t.blocker_reason ? ` | Blocked: ${t.blocker_reason}` : ''} | ID: ${t.id}`
-    ).join('\n')}`
-    : '\n\nThe board is currently empty. No tasks yet.';
-
-  const currentDate = `\nCurrent Date & Time: ${now.toISOString()}`;
-  const aiPayload = {
-    messages: [
-      { role: 'system', content: SYSTEM_PROMPT + currentDate + boardContext },
-      { role: 'user', content: message }
-    ],
-    max_tokens: 1024,
-    temperature: 0.6,
-  };
-
-  const groqKey = c.env?.GROQ_API_KEY;
-  if (groqKey && groqKey !== 'your_groq_api_key_here') {
-    const groqModel = c.env?.GROQ_MODEL || 'llama-3.1-8b-instant';
-    try {
-      const groqResp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${groqKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          model: groqModel,
-          messages: aiPayload.messages,
-          max_tokens: aiPayload.max_tokens,
-          temperature: aiPayload.temperature,
-        }),
-      });
-
-      if (groqResp.ok) {
-        const groqData = await groqResp.json();
-        const content = groqData?.choices?.[0]?.message?.content;
-        if (typeof content === 'string' && content.trim()) {
-          aiOutputText = content;
-        }
-      } else {
-        console.warn('Groq API error:', groqResp.status);
-      }
-    } catch (groqErr) {
-      console.warn('Groq API request failed, falling back to local co-pilot:', groqErr.message);
-    }
-  } else {
-    console.warn('GROQ_API_KEY is not configured; falling back to local co-pilot.');
-  }
-
-  // ── 3. PARSE AI OUTPUT (IF WORKERS AI SUCCEEDED) ──
-  if (aiOutputText) {
-    const toolCallMatch = aiOutputText.match(/<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/) ||
-      aiOutputText.match(/```json\s*\n?([\s\S]*?)\n?```/);
-
-    if (toolCallMatch) {
-      try {
-        const rawMutation = JSON.parse(toolCallMatch[1]);
-        const mutation = rawMutation.action ? rawMutation : { action: rawMutation.action, task: rawMutation.task || rawMutation };
-        const validationError = validateMutation(mutation);
-        if (validationError) {
-          console.warn('AI mutation failed schema validation:', validationError);
-          return c.json({
-            type: 'conversation',
-            engine: aiEngine,
-            message: `I couldn't apply that change automatically (${validationError}). Please try phrasing it more specifically.`,
-          });
-        }
-
-        const result = await executeMutation(DB, mutation, tasks);
-        const cleanText = aiOutputText.replace(/<tool_call>[\s\S]*?<\/tool_call>/g, '').replace(/```json[\s\S]*?```/g, '').trim();
-
-        if (!result.success) {
-          return c.json({
-            type: 'conversation',
-            engine: aiEngine,
-            message: result.error || 'Could not complete that task action.',
-          });
-        }
-
-        return c.json({
-          type: 'mutation',
-          engine: aiEngine,
-          mutation: mutation,
-          result: result,
-          message: cleanText || `Done! ${getMutationDescription(mutation)}`,
-        });
-      } catch (parseErr) {
-        console.warn('Failed to parse AI JSON tool call:', parseErr.message);
-      }
-    }
-
-    // Return conversational text from LLM
+  if (questionIntent) {
     return c.json({
       type: 'conversation',
-      engine: aiEngine,
-      message: aiOutputText.replace(/<\/?tool_call>/g, '').trim(),
+      engine: 'local-copilot',
+      message: analyzeBoardLocally(tasks, questionIntent, message),
     });
   }
 
-  // ═══════════════════════════════════════════════════════════════
-  // 4. BULLETPROOF LOCAL CO-PILOT FALLBACK (Zero 500 Errors!)
-  // ═══════════════════════════════════════════════════════════════
-  // If Workers AI is offline, rate-limited, or unconfigured, the local co-pilot
-  // answers with high precision from live D1 data!
-  console.log('Serving request via Local Intelligent Co-Pilot Engine');
-
-  const localReport = analyzeBoardLocally(tasks, questionIntent || 'summary', message);
   return c.json({
     type: 'conversation',
     engine: 'local-copilot',
-    message: localReport,
+    message: `I didn't find a matching task or explicit command for "${message.trim()}". Try saying e.g. **"Add DSA preparation daily at 4:30 AM"**, **"Move A2Z DSA Sheet to urgent"**, **"Reschedule LeetCode to tomorrow"**, or **"Cancel login the builder center"**.`,
   });
 });
+
+// ── Execute a native Groq Agent Tool Call against D1 ──
+async function executeAgentTool(db, toolName, args, tasks, tomorrowStr) {
+  const now = new Date().toISOString();
+
+  switch (toolName) {
+    case 'create_task': {
+      const title = typeof args.title === 'string' ? args.title.trim().slice(0, 300) : '';
+      if (!title) return { success: false, mutated: false, error: 'Task title is required.' };
+      const columnName = VALID_COLUMNS.has(args.column_name) ? args.column_name : 'todo';
+      const period = VALID_PERIODS.has(args.period) ? args.period : 'none';
+      const dueDate = args.due_date && /^\d{4}-\d{2}-\d{2}$/.test(args.due_date) ? args.due_date : null;
+      const blockerReason = typeof args.blocker_reason === 'string' ? args.blocker_reason.slice(0, 500) : null;
+
+      const id = `task_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+      const posResult = await db.prepare(
+        'SELECT COALESCE(MAX(position), -1) + 1 as next_pos FROM tasks WHERE column_name = ?'
+      ).bind(columnName).first();
+
+      await db.prepare(
+        `INSERT INTO tasks (id, title, column_name, due_date, period, blocker_reason, position, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(id, title, columnName, dueDate, period, blockerReason, posResult?.next_pos ?? 0, now, now).run();
+
+      return {
+        success: true,
+        mutated: true,
+        id,
+        title,
+        column_name: columnName,
+        period,
+        due_date: dueDate,
+        summary: `Created **"${title}"** in **${columnName.toUpperCase()}**${period !== 'none' ? ` (${period})` : ''}.`,
+      };
+    }
+
+    case 'update_task': {
+      const match = findTaskMatch(args.task_id_or_title, tasks);
+      if (!match) return { success: false, mutated: false, error: `Task "${args.task_id_or_title}" not found.` };
+
+      const newTitle = typeof args.title === 'string' && args.title.trim() ? args.title.trim().slice(0, 300) : match.title;
+      const newCol = VALID_COLUMNS.has(args.column_name) ? args.column_name : match.column_name;
+      const newPeriod = VALID_PERIODS.has(args.period) ? args.period : match.period;
+      const newChecked = typeof args.is_checked === 'boolean' ? (args.is_checked ? 1 : 0) : match.is_checked;
+      const newReason = args.blocker_reason !== undefined ? (args.blocker_reason || null) : match.blocker_reason;
+      let newDue = match.due_date;
+      if (args.due_date === '') newDue = null;
+      else if (args.due_date && /^\d{4}-\d{2}-\d{2}$/.test(args.due_date)) newDue = args.due_date;
+      else if (args.due_date === undefined && args.column_name === undefined && args.is_checked === undefined && args.title === undefined) {
+        newDue = tomorrowStr;
+      }
+
+      await db.prepare(
+        `UPDATE tasks SET title = ?, column_name = ?, due_date = ?, period = ?, is_checked = ?, blocker_reason = ?, updated_at = ? WHERE id = ?`
+      ).bind(newTitle, newCol, newDue, newPeriod, newChecked, newReason, now, match.id).run();
+
+      return {
+        success: true,
+        mutated: true,
+        id: match.id,
+        title: newTitle,
+        column_name: newCol,
+        due_date: newDue,
+        summary: `Updated **"${newTitle}"**${newDue ? ` (due ${newDue})` : ''}.`,
+      };
+    }
+
+    case 'move_task': {
+      const match = findTaskMatch(args.task_id_or_title, tasks);
+      if (!match) return { success: false, mutated: false, error: `Task "${args.task_id_or_title}" not found.` };
+      if (!VALID_COLUMNS.has(args.column_name)) return { success: false, mutated: false, error: `Invalid column: ${args.column_name}` };
+
+      const reason = args.blocker_reason !== undefined ? args.blocker_reason : match.blocker_reason;
+      await db.prepare(
+        'UPDATE tasks SET column_name = ?, blocker_reason = ?, updated_at = ? WHERE id = ?'
+      ).bind(args.column_name, reason || null, now, match.id).run();
+
+      return {
+        success: true,
+        mutated: true,
+        id: match.id,
+        title: match.title,
+        column_name: args.column_name,
+        summary: `Moved **"${match.title}"** to **${args.column_name.toUpperCase()}**.`,
+      };
+    }
+
+    case 'delete_task': {
+      const match = findTaskMatch(args.task_id_or_title, tasks);
+      if (!match) return { success: false, mutated: false, error: `Task "${args.task_id_or_title}" not found.` };
+
+      await db.prepare('DELETE FROM tasks WHERE id = ?').bind(match.id).run();
+      return {
+        success: true,
+        mutated: true,
+        id: match.id,
+        title: match.title,
+        summary: `Cancelled and deleted **"${match.title}"**.`,
+      };
+    }
+
+    case 'query_tasks': {
+      const today = new Date().toISOString().split('T')[0];
+      const active = tasks.filter(t => !t.is_checked);
+      const filter = args.filter || 'all';
+      let filtered = active;
+      if (filter === 'overdue') filtered = active.filter(t => t.due_date && t.due_date < today);
+      else if (filter === 'due_today') filtered = active.filter(t => t.due_date === today);
+      else if (['urgent', 'inprogress', 'blocked', 'todo'].includes(filter)) filtered = active.filter(t => t.column_name === filter);
+      else if (['daily', 'weekly'].includes(filter)) filtered = active.filter(t => t.period === filter);
+
+      return {
+        success: true,
+        mutated: false,
+        filter,
+        count: filtered.length,
+        tasks: filtered.map(t => ({ id: t.id, title: t.title, column: t.column_name, due_date: t.due_date, period: t.period, blocker_reason: t.blocker_reason })),
+      };
+    }
+
+    default:
+      return { success: false, mutated: false, error: `Unknown tool: ${toolName}` };
+  }
+}
 
 const VALID_ACTIONS = new Set(['create', 'update', 'delete', 'move']);
 const VALID_COLUMNS = new Set(['todo', 'urgent', 'inprogress', 'blocked']);
