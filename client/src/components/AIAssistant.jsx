@@ -164,6 +164,7 @@ export default function AIAssistant({ onMutation, showToast }) {
     messages,
     isLoading,
     isRecording,
+    voiceDraft,
     sendMessage,
     startVoiceInput,
     clearMessages,
@@ -336,11 +337,11 @@ export default function AIAssistant({ onMutation, showToast }) {
           ref={inputRef}
           className="ai-panel__text-input term-input"
           type="text"
-          value={inputText}
+          value={isRecording ? voiceDraft : inputText}
           onChange={(e) => setInputText(e.target.value)}
           onKeyDown={handleKeyDown}
           placeholder={isRecording ? 'Listening to voice...' : 'Ask Lee or type command (e.g. Summary, What is urgent?)...'}
-          disabled={isLoading}
+          disabled={isLoading || isRecording}
           id="ai-text-input"
         />
 

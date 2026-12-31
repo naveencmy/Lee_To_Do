@@ -16,10 +16,18 @@ export function useAI(onMutation) {
   ]);
   const [isLoading, setIsLoading] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
+  const [voiceDraft, setVoiceDraft] = useState('');
   const recognitionRef = useRef(null);
+  const finalTranscriptRef = useRef('');
+  const latestTranscriptRef = useRef('');
+  const silenceTimerRef = useRef(null);
+  const hasSentVoiceRef = useRef(false);
 
   useEffect(() => {
     return () => {
+      if (silenceTimerRef.current) {
+        clearTimeout(silenceTimerRef.current);
+      }
       if (recognitionRef.current) {
         try {
           recognitionRef.current.stop();
@@ -83,7 +91,7 @@ export function useAI(onMutation) {
     }
   }, [isLoading, onMutation]);
 
-  // ── Voice Input using Web Speech API ──
+  // ── Voice Input using Web Speech API (Continuous, Single-Send) ──
   const startVoiceInput = useCallback(() => {
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
 
@@ -100,34 +108,81 @@ export function useAI(onMutation) {
     }
 
     if (isRecording) {
-      // Stop recording
+      if (silenceTimerRef.current) {
+        clearTimeout(silenceTimerRef.current);
+        silenceTimerRef.current = null;
+      }
       if (recognitionRef.current) {
         recognitionRef.current.stop();
       }
-      setIsRecording(false);
       return;
     }
 
     const recognition = new SpeechRecognition();
     recognition.lang = 'en-IN';
-    recognition.interimResults = false;
+    recognition.interimResults = true;
     recognition.maxAlternatives = 1;
-    recognition.continuous = false;
+    recognition.continuous = true;
+
+    finalTranscriptRef.current = '';
+    latestTranscriptRef.current = '';
+    hasSentVoiceRef.current = false;
+    setVoiceDraft('');
+
+    const flushAndSend = () => {
+      if (hasSentVoiceRef.current) return;
+      const fullText = (latestTranscriptRef.current || finalTranscriptRef.current).trim();
+      if (fullText) {
+        hasSentVoiceRef.current = true;
+        finalTranscriptRef.current = '';
+        latestTranscriptRef.current = '';
+        setVoiceDraft('');
+        sendMessage(fullText);
+      } else {
+        setVoiceDraft('');
+      }
+    };
 
     recognition.onstart = () => setIsRecording(true);
 
     recognition.onresult = (event) => {
-      const transcript = event.results[0][0].transcript;
-      setIsRecording(false);
-      if (transcript.trim()) {
-        sendMessage(transcript);
+      let interim = '';
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const result = event.results[i];
+        const piece = result[0]?.transcript || '';
+        if (result.isFinal) {
+          finalTranscriptRef.current = `${finalTranscriptRef.current} ${piece}`.trim();
+        } else {
+          interim += piece;
+        }
       }
+
+      const combined = `${finalTranscriptRef.current} ${interim}`.trim();
+      latestTranscriptRef.current = combined;
+      setVoiceDraft(combined);
+
+      // Reset silence timer: auto-stop & send after 1.8s of silence once speech is captured
+      if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = setTimeout(() => {
+        if (recognitionRef.current) {
+          try {
+            recognitionRef.current.stop();
+          } catch {
+            // Ignore if already stopped
+          }
+        }
+      }, 1800);
     };
 
     recognition.onerror = (event) => {
       console.error('Speech recognition error:', event.error);
+      if (silenceTimerRef.current) {
+        clearTimeout(silenceTimerRef.current);
+        silenceTimerRef.current = null;
+      }
       setIsRecording(false);
-      if (event.error !== 'aborted') {
+      setVoiceDraft('');
+      if (event.error !== 'aborted' && event.error !== 'no-speech') {
         setMessages((prev) => [
           ...prev,
           {
@@ -139,7 +194,14 @@ export function useAI(onMutation) {
       }
     };
 
-    recognition.onend = () => setIsRecording(false);
+    recognition.onend = () => {
+      if (silenceTimerRef.current) {
+        clearTimeout(silenceTimerRef.current);
+        silenceTimerRef.current = null;
+      }
+      setIsRecording(false);
+      flushAndSend();
+    };
 
     recognitionRef.current = recognition;
     recognition.start();
@@ -160,6 +222,7 @@ export function useAI(onMutation) {
     messages,
     isLoading,
     isRecording,
+    voiceDraft,
     sendMessage,
     startVoiceInput,
     clearMessages,
