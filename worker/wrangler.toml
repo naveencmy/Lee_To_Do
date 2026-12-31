@@ -9,10 +9,13 @@ binding = "DB"
 database_name = "lee-todo-db"
 database_id = "73af9aaa-7064-4081-a9fa-ef2c95ba52d4"  
 
-# Environment variables (set via wrangler secret put)
-# GROQ_API_KEY (Groq API key for fast LLM inference)
-# GROQ_MODEL (optional, defaults to llama-3.1-8b-instant)
-# ALLOWED_ORIGINS (optional comma-separated frontend origins for CORS)
+# Non-secret environment variables
+[vars]
+ALLOWED_ORIGINS = "https://lee-to-do.kernelraise.workers.dev"
+GROQ_MODEL = "llama-3.1-8b-instant"
+
+# Secrets (set via wrangler secret put or Cloudflare Dashboard)
+# GROQ_API_KEY
 # VAPID_PUBLIC_KEY
 # VAPID_PRIVATE_KEY
 # VAPID_SUBJECT  (mailto:your@email.com)
