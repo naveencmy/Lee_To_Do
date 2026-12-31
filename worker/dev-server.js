@@ -119,12 +119,8 @@ async function sendPushToAll(payload) {
 }
 
 // ═══════════════════════════════════════════════════════════════
-// CLOUDFLARE WORKERS AI & AI GATEWAY — REST API integration
+// GROQ AI — REST API integration
 // ═══════════════════════════════════════════════════════════════
-const CF_ACCOUNT_ID = process.env.CF_ACCOUNT_ID;
-const CF_API_TOKEN = process.env.CF_API_TOKEN;
-const CF_AI_GATEWAY = process.env.CF_AI_GATEWAY || process.env.CF_AI_GATEWAY_ID || null;
-const AI_MODEL = '@cf/meta/llama-3.1-8b-instruct';
 const GROQ_API_KEY = process.env.GROQ_API_KEY;
 const GROQ_MODEL = process.env.GROQ_MODEL || 'llama-3.1-8b-instant';
 
@@ -142,112 +138,45 @@ function parseAiOutput(data) {
   return null;
 }
 
-async function callWorkersAI(messages) {
-  // 0. Try Groq API first if GROQ_API_KEY is configured
-  if (GROQ_API_KEY && GROQ_API_KEY !== 'your_groq_api_key_here') {
-    try {
-      console.log(`🤖 Calling Groq API (${GROQ_MODEL})...`);
-      const groqResp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${GROQ_API_KEY}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          model: GROQ_MODEL,
-          messages,
-          max_tokens: 1024,
-          temperature: 0.6,
-        }),
-      });
-
-      if (groqResp.ok) {
-        const data = await groqResp.json();
-        const text = parseAiOutput(data);
-        if (text) {
-          lastAiSuccessMethod = `Groq API (${GROQ_MODEL})`;
-          lastAiError = null;
-          console.log(`Groq API success (${GROQ_MODEL})!`);
-          return text;
-        }
-      } else {
-        const errText = await groqResp.text();
-        console.warn('Groq API error:', groqResp.status, errText);
-        lastAiError = `Groq API HTTP ${groqResp.status}: ${errText.slice(0, 150)}`;
-      }
-    } catch (err) {
-      console.warn('Groq API fetch error:', err.message);
-      lastAiError = `Groq API network error: ${err.message}`;
-    }
-  }
-
-  if (!CF_ACCOUNT_ID || !CF_API_TOKEN ||
-    CF_ACCOUNT_ID === 'your_cloudflare_account_id_here' ||
-    CF_API_TOKEN === 'your_cloudflare_api_token_here') {
-    lastAiError = 'Cloudflare credentials (CF_ACCOUNT_ID / CF_API_TOKEN) are missing or set to placeholder.';
+async function callGroqAI(messages) {
+  if (!GROQ_API_KEY || GROQ_API_KEY === 'your_groq_api_key_here') {
+    lastAiError = 'GROQ_API_KEY is missing or set to placeholder.';
     return null;
   }
 
-  // 1. Direct Cloudflare Workers AI endpoint: https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}
-  const url = `https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/ai/run/${AI_MODEL}`;
   try {
-    console.log(`🤖 Calling Cloudflare Workers AI endpoint: ${url}`);
-    const response = await fetch(url, {
+    console.log(`🤖 Calling Groq API (${GROQ_MODEL})...`);
+    const groqResp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
       method: 'POST',
       headers: {
-        'Authorization': `Bearer ${CF_API_TOKEN}`,
+        'Authorization': `Bearer ${GROQ_API_KEY}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ messages }),
+      body: JSON.stringify({
+        model: GROQ_MODEL,
+        messages,
+        max_tokens: 1024,
+        temperature: 0.6,
+      }),
     });
 
-    if (response.ok) {
-      const data = await response.json();
+    if (groqResp.ok) {
+      const data = await groqResp.json();
       const text = parseAiOutput(data);
       if (text) {
-        lastAiSuccessMethod = 'Direct Cloudflare Workers AI (@cf/meta/llama-3.1-8b-instruct)';
+        lastAiSuccessMethod = `Groq API (${GROQ_MODEL})`;
         lastAiError = null;
-        console.log(`Direct Cloudflare Workers AI success!`);
+        console.log(`Groq API success (${GROQ_MODEL})!`);
         return text;
       }
     } else {
-      const errText = await response.text();
-      console.warn('Cloudflare Workers AI error:', response.status, errText);
-      lastAiError = `Workers AI HTTP ${response.status}: ${errText.slice(0, 150)}`;
+      const errText = await groqResp.text();
+      console.warn('Groq API error:', groqResp.status, errText);
+      lastAiError = `Groq API HTTP ${groqResp.status}: ${errText.slice(0, 150)}`;
     }
   } catch (err) {
-    console.warn('Cloudflare Workers AI fetch error:', err.message);
-    lastAiError = `Workers AI network error: ${err.message}`;
-  }
-
-  // 2. Secondary fallback to Cloudflare AI Gateway if configured
-  if (CF_AI_GATEWAY) {
-    const gwUrl = `https://gateway.ai.cloudflare.com/v1/${CF_ACCOUNT_ID}/${CF_AI_GATEWAY}/workers-ai/${AI_MODEL}`;
-    try {
-      console.log(`🤖 Attempting Cloudflare AI Gateway: ${gwUrl}...`);
-      const response = await fetch(gwUrl, {
-        method: 'POST',
-        headers: {
-          'cf-aig-authorization': `Bearer ${CF_API_TOKEN}`,
-          'Authorization': `Bearer ${CF_API_TOKEN}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ messages }),
-      });
-
-      if (response.ok) {
-        const data = await response.json();
-        const text = parseAiOutput(data);
-        if (text) {
-          lastAiSuccessMethod = `AI Gateway (${CF_AI_GATEWAY})`;
-          lastAiError = null;
-          console.log(` Cloudflare AI Gateway success: ${lastAiSuccessMethod}`);
-          return text;
-        }
-      }
-    } catch (err) {
-      console.warn(' Cloudflare AI Gateway error:', err.message);
-    }
+    console.warn('Groq API fetch error:', err.message);
+    lastAiError = `Groq API network error: ${err.message}`;
   }
 
   return null;
@@ -655,7 +584,7 @@ CRITICAL INTENT RULES:
 3. For task deletes: return ONLY \`\`\`json\n{"action":"delete","title_match":"..."}\n\`\`\`
 4. For questions/summaries: Lead with an overview metric bar, group under ### headers, and end with > 💡 **Next Action Recommendation:**.`;
 
-  const aiResponse = await callWorkersAI([
+  const aiResponse = await callGroqAI([
     { role: 'system', content: systemPrompt },
     { role: 'user', content: message },
   ]);

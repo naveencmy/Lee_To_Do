@@ -328,10 +328,10 @@ export default function Settings({ notifications, showToast, theme = 'dark', set
 
         <div className="settings__item">
           <div className="settings__item-info">
-            <div className="settings__item-label">AI Gateway & Inference</div>
-            <div className="settings__item-desc">Cloudflare Workers AI Llama-3.1-8B with local NLP Fallback</div>
+            <div className="settings__item-label">AI Inference Engine</div>
+            <div className="settings__item-desc">Groq API (Llama-3.1-8B-Instant) with local NLP Fallback</div>
           </div>
-          <span className="term-status-pill">LLAMA_3.1</span>
+          <span className="term-status-pill">GROQ_AI</span>
         </div>
       </div>
     </div>

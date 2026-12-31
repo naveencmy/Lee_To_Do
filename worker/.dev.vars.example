@@ -10,9 +10,6 @@ VAPID_PUBLIC_KEY=your_vapid_public_key_here
 VAPID_PRIVATE_KEY=your_vapid_private_key_here
 VAPID_SUBJECT=mailto:your-email@example.com
 
-# AI Gateway (optional - for routing through AI Gateway)
-AI_GATEWAY_SLUG=lee-todo-gateway
-
 # Groq API Key (fast LLM inference for AI Co-Pilot)
 # Get your key from: https://console.groq.com/keys
 GROQ_API_KEY=your_groq_api_key_here

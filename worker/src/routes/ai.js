@@ -1,6 +1,6 @@
 // ═══════════════════════════════════════════════════════════════
-// AI Assistant Routes — Cloudflare Workers AI + Bulletproof Co-Pilot Engine
-// Zero-Failure Architecture: Dual LLM + Deterministic Semantic NLP Fallback
+// AI Assistant Routes — Groq API + Bulletproof Co-Pilot Engine
+// Zero-Failure Architecture: Groq LLM + Deterministic Semantic NLP Fallback
 // ═══════════════════════════════════════════════════════════════
 import { Hono } from 'hono';
 
@@ -218,7 +218,7 @@ Format like Google Gemini:
 
 // ── POST /api/ai/chat — Main AI endpoint ──
 aiRouter.post('/chat', async (c) => {
-  const { AI, DB } = c.env;
+  const { DB } = c.env;
   let body = {};
   try {
     body = await c.req.json();
@@ -356,10 +356,10 @@ aiRouter.post('/chat', async (c) => {
   else if (/\b(summary|digest|status|overview|report|stats|board)\b/i.test(msgLower)) questionIntent = 'summary';
 
   // ═══════════════════════════════════════════════════════════════
-  // 2. GROQ API / WORKERS AI EXECUTION WITH GRACEFUL FALLBACK
+  // 2. GROQ API EXECUTION WITH GRACEFUL LOCAL FALLBACK
   // ═══════════════════════════════════════════════════════════════
   let aiOutputText = null;
-  let aiEngine = 'workers-ai';
+  const aiEngine = 'groq';
 
   const now = new Date();
   const contextTasks = tasks.slice(0, 100);
@@ -379,7 +379,6 @@ aiRouter.post('/chat', async (c) => {
     temperature: 0.6,
   };
 
-  // 2A. Try Groq API first if GROQ_API_KEY is configured
   const groqKey = c.env?.GROQ_API_KEY;
   if (groqKey && groqKey !== 'your_groq_api_key_here') {
     const groqModel = c.env?.GROQ_MODEL || 'llama-3.1-8b-instant';
@@ -403,39 +402,15 @@ aiRouter.post('/chat', async (c) => {
         const content = groqData?.choices?.[0]?.message?.content;
         if (typeof content === 'string' && content.trim()) {
           aiOutputText = content;
-          aiEngine = 'groq';
         }
       } else {
         console.warn('Groq API error:', groqResp.status);
       }
     } catch (groqErr) {
-      console.warn('Groq API request failed, falling back:', groqErr.message);
+      console.warn('Groq API request failed, falling back to local co-pilot:', groqErr.message);
     }
-  }
-
-  // 2B. Fallback to Cloudflare Workers AI if Groq is unavailable/unconfigured
-  if (!aiOutputText && AI && typeof AI.run === 'function') {
-    const gatewayId = c.env.AI_GATEWAY_ID || c.env.CF_AI_GATEWAY || c.env.AI_GATEWAY_SLUG;
-
-    try {
-      let aiResponse;
-      if (gatewayId) {
-        aiResponse = await AI.run('@cf/meta/llama-3.1-8b-instruct', aiPayload, { gateway: { id: gatewayId, skipCache: false } });
-      } else {
-        aiResponse = await AI.run('@cf/meta/llama-3.1-8b-instruct', aiPayload);
-      }
-      aiOutputText = aiResponse?.response || aiResponse?.result?.response || (typeof aiResponse === 'string' ? aiResponse : null);
-      if (aiOutputText) aiEngine = 'workers-ai';
-    } catch (gwErr) {
-      console.warn('Workers AI primary model failed, trying fallback model:', gwErr.message);
-      try {
-        const fallbackResp = await AI.run('@cf/meta/llama-3-8b-instruct', aiPayload);
-        aiOutputText = fallbackResp?.response || fallbackResp?.result?.response || (typeof fallbackResp === 'string' ? fallbackResp : null);
-        if (aiOutputText) aiEngine = 'workers-ai';
-      } catch (fallbackErr) {
-        console.warn('Workers AI fallback model also unavailable:', fallbackErr.message);
-      }
-    }
+  } else {
+    console.warn('GROQ_API_KEY is not configured; falling back to local co-pilot.');
   }
 
   // ── 3. PARSE AI OUTPUT (IF WORKERS AI SUCCEEDED) ──
